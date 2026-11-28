@@ -1,0 +1,5 @@
+interface:
+
+  display_name: "RMCB"
+
+  short_description: "STM32 OpenOCD 烧录与 GDB 调试"

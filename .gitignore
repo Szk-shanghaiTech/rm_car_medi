@@ -1,0 +1,10 @@
+build/
+log/
+
+MDK-ARM/*
+!MDK-ARM/RMCB.uvoptx
+!MDK-ARM/RMCB.uvprojx
+!MDK-ARM/startup_stm32f407xx.s
+
+.vscode/
+.idea/
