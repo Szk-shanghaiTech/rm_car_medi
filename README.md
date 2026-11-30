@@ -111,7 +111,9 @@ Python 3.9 @ `D:\Python\Python39`，依赖 `pyserial`、`numpy`、`matplotlib`�
 | 轮半径 / 轴距 / 轮距 | 75 mm / 210 mm / 210 mm | |
 | `CHASSIS_MAX_WHEEL_DEG_S` | 4000 | |
 | `CHASSIS_CURRENT_LIMIT_A` | 10 | 单轮电流限幅 |
-| `CHASSIS_LINEAR_ACCEL_MPS2` | 30 | 车体线加速度斜坡 |
+| `CHASSIS_LINEAR_ACCEL_MPS2` | 1.5 | 合平移加速度斜坡，m/s²（待实车验证） |
+| `CHASSIS_LINEAR_DECEL_MPS2` | 2.0 | 合平移减速度斜坡，m/s²（停车距离会变长） |
+| `CHASSIS_CURRENT_SLEW_A_PER_S` | 20 | 驱动/残速制动共用变化率，A/s；非附着力限流 |
 | `CHASSIS_FF_J_A_PER_DEG_S2` | 4.80e-4 | 前馈惯量项（实测） |
 | `CHASSIS_FF_ACCEL_TAU_S` | 0.005 | 目标角加速度一阶低通 |
 | PID | kp 0.004 / ki 0.02 / kd 0 | 四轮相同，积分限幅 ±2 A |
@@ -119,6 +121,21 @@ Python 3.9 @ `D:\Python\Python39`，依赖 `pyserial`、`numpy`、`matplotlib`�
 C620 ID 映射（实测，非顺序）：**A=1、B=4、C=2、D=3**，A/C 与 B/D 分别对角。
 
 ---
+
+## 起步与急刹防滑（首版，待实车验证）
+
+整车含电池 9.25 kg，按 μ=0.5 的等载模型，单轮接地转矩预算约 0.851 N·m。
+本版先做矢量加减速、渐弱残速制动和统一电流变化率限制，**不是闭环牵引力控制，不能保证不打滑**。
+完整讨论、计算假设、配重取舍与低速验收计划见 [讨论记录与首版方案](docs/起步与急刹防滑-讨论记录与首版方案.md)。
+
+主机回归（Python 3.9+，Clang/GCC；不依赖板子）：
+
+```sh
+python3 tests/host/run_tests.py
+```
+
+该命令编译实际底盘/PID 源码并替换硬件接口；不代表 Keil/MCU 构建或实车测试通过。
+本版不更新 `release/` 的历史 hex，原台架响应数据和以上构建体积属于改动前固件。
 
 ## 已知问题
 
