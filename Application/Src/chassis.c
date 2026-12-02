@@ -1,4 +1,5 @@
 #include "chassis.h"
+#include "chassis_motion.h"
 
 #include <math.h>
 #include <stdint.h>
@@ -34,29 +35,26 @@
 #define CHASSIS_MAX_WHEEL_DEG_S 4000.0f
 /** 单轮电流上限，A。1 A 只够空转，带不动整车；方向确认后改到 3 A 起步。 */
 #define CHASSIS_CURRENT_LIMIT_A 10.0f
-/** 车体线加速度上限，m/s^2。放开限制，靠电流上限兜底。 */
-#define CHASSIS_LINEAR_ACCEL_MPS2 30.0f
+/** 合平移加速度，m/s²。9.25 kg / μ=0.5 的低速验证初值，不是防滑保证。 */
+#define CHASSIS_LINEAR_ACCEL_MPS2 1.5f
 /** 车体角加速度上限，rad/s^2。原 200 太猛：转向起步瞬间四轮目标一起跳到高速，
  *  前馈把 J·ω̇ 全给出来，手感就是"一冲"。降到 80 后满舵约 0.15 s 到位。 */
 #define CHASSIS_ANGULAR_ACCEL_RPS2 80.0f
-/** 减速时的车体线减速度上限，m/s^2。 */
-#define CHASSIS_LINEAR_DECEL_MPS2 40.0f
+/** 合平移减速度，m/s²。制动距离会变长，实车先从 0.5 m/s 验证。 */
+#define CHASSIS_LINEAR_DECEL_MPS2 2.0f
+/** 驱动/残速制动共用的电流变化率，A/s；经验初值，不是 μN 限流。 */
+#define CHASSIS_CURRENT_SLEW_A_PER_S 20.0f
 /** 减速时的车体角减速度上限，rad/s^2。 */
 #define CHASSIS_ANGULAR_DECEL_RPS2 120.0f
 
-/* 主动制动：目标归零、轮子还在转的时候，用**恒定电流**反向制动。
- * 恒定电流 = 恒定转矩 = 恒定减速度，转速随时间线性下降；
- * 原来按转速比例给电流（0.6 + 0.008×v）会让高速段刹得猛、低速段刹得软，是指数衰减。 */
+/* 目标归零后的残速制动：比例反向电流，低速渐弱；与正常驱动共用变化率限制。
+ * 不再叠加内部摩擦电流：内部阻力已经帮助减速。轮速为零不代表车身不滑动。 */
 /** 进入制动的转速门限，deg/s。要明显高于静止时的测速噪声，否则会来回开关造成抖动。 */
 #define CHASSIS_BRAKE_ENTER_DEG_S 80.0f
 /** 退出制动的转速门限，deg/s（滞回）。低于噪声区就断开，剩下的靠摩擦停住。 */
 #define CHASSIS_BRAKE_EXIT_DEG_S 40.0f
-/** 制动电流，A（按整车惯量调，太大容易在停止瞬间反向冲一下）。 */
+/** 残速制动电流上限，A；保留原量级，不代表已标定的轮地附着上限。 */
 #define CHASSIS_BRAKE_CURRENT_A 2.5f
-/** 1 = 制动电流按该轮实测摩擦补齐；0 = 四轮一律 2.5 A。
- *  四轮摩擦实测差 33%（i_c 0.273~0.363 A），一律 2.5 A 时摩擦小的轮刹得凶、
- *  摩擦大的轮刹得软，减速度不一致，停车瞬间车身会往一侧甩。 */
-#define CHASSIS_BRAKE_FRICTION_ENABLE 1
 /** 静止摩擦力补偿，A。0 表示关闭；低速爬不动时给 0.2~0.4，别太大否则会蠕动。
  *  已被下面的逐轮摩擦前馈取代，保留是为了能单独 A/B 对比。 */
 #define CHASSIS_FRICTION_FF_A 0.0f
@@ -264,34 +262,17 @@ static void chassis_registerOnline(chassis_t *chassis) {
   }
 }
 
-void chassis_start(chassis_t *chassis) {
-  if (!chassis)
-    debug_panic("chassis start null");
-  for (unsigned i = 0; i < CHASSIS_WHEEL_COUNT; ++i) {
-    pid_reset(&chassis->pid[i], 0.0f);
-    chassis->targetDegS[i] = 0.0f;
-    chassis->currentA[i] = 0.0f;
-    /* 前馈状态一起清：否则上一次停机时残留的加速度会让重启第一拍就多给电流。 */
-    chassis->ffPrevTarget[i] = 0.0f;
-    chassis->ffAccel[i] = 0.0f;
-    chassis->ffCurrentA[i] = 0.0f;
-  }
+/** 安全撤流不走斜坡；同时清历史，反馈恢复后从零重新起步。 */
+static void chassis_clearOutput(chassis_t *chassis) {
   chassis->vx = 0.0f;
   chassis->vy = 0.0f;
   chassis->wz = 0.0f;
-  chassis->enabled = 1U;
-}
-
-void chassis_stop(chassis_t *chassis) {
-  if (!chassis)
-    debug_panic("chassis stop null");
-  chassis->enabled = 0U;
-  chassis->vx = 0.0f;
-  chassis->vy = 0.0f;
-  chassis->wz = 0.0f;
+  chassis->brakeMask = 0U;
+  chassis->feedbackValid = 0U;
   for (unsigned i = 0; i < CHASSIS_WHEEL_COUNT; ++i) {
     pid_reset(&chassis->pid[i], 0.0f);
     chassis->targetDegS[i] = 0.0f;
+    chassis->velocityDegS[i] = 0.0f;
     chassis->currentA[i] = 0.0f;
     chassis->ffPrevTarget[i] = 0.0f;
     chassis->ffAccel[i] = 0.0f;
@@ -301,6 +282,20 @@ void chassis_stop(chassis_t *chassis) {
   }
 }
 
+void chassis_start(chassis_t *chassis) {
+  if (!chassis)
+    debug_panic("chassis start null");
+  chassis_clearOutput(chassis);
+  chassis->enabled = 1U;
+}
+
+void chassis_stop(chassis_t *chassis) {
+  if (!chassis)
+    debug_panic("chassis stop null");
+  chassis->enabled = 0U;
+  chassis_clearOutput(chassis);
+}
+
 /** 轮子布局：
  *   0 = 十字型：四个轮子在正前 / 正后 / 正左 / 正右，轮子沿切向驱动，平移只用一对轮子；
  *   1 = X 型：四个轮子装在 45° 方向（四个角），解算坐标系旋转 45°，平移时四个轮子都参与。
@@ -308,38 +303,27 @@ void chassis_stop(chassis_t *chassis) {
 #define CHASSIS_LAYOUT_X 1
 
 void chassis_update(chassis_t *chassis, float vx, float vy, float wz, float dt) {
-  if (!chassis || !(dt > 0.0f))
+  if (!chassis)
     return;
-
-  /* 0. 补齐还没登记的电调；四台没齐就只保持空闲，不出力也不阻塞。 */
-  chassis_registerOnline(chassis);
-  if (!chassis_isReady(chassis)) {
-    for (unsigned i = 0; i < CHASSIS_WHEEL_COUNT; ++i) {
-      chassis->targetDegS[i] = 0.0f;
-      chassis->currentA[i] = 0.0f;
-      chassis->ffPrevTarget[i] = 0.0f;
-      chassis->ffAccel[i] = 0.0f;
-      chassis->ffCurrentA[i] = 0.0f;
-    }
-    chassis->vx = 0.0f;
-    chassis->vy = 0.0f;
-    chassis->wz = 0.0f;
-    chassis->feedbackValid = 0U;
+  if (!(dt > 0.0f) || !isfinite(dt) || !isfinite(vx) || !isfinite(vy) || !isfinite(wz)) {
+    chassis_clearOutput(chassis);
     return;
   }
 
-  /* 1. 车体速度斜坡：把摇杆的阶跃变成有限加速度，避免起步打滑、过流。
-   *    减速用更大的斜率，松杆和反向时能更快把目标拉到 0。 */
-  const float linearAccel = CHASSIS_LINEAR_ACCEL_MPS2 * dt;
-  const float linearDecel = CHASSIS_LINEAR_DECEL_MPS2 * dt;
+  /* 0. 补登记仍在后台进行；未齐/未使能时安全撤流，不走平滑或残速制动。 */
+  chassis_registerOnline(chassis);
+  if (!chassis_isReady(chassis) || !chassis->enabled) {
+    chassis_clearOutput(chassis);
+    return;
+  }
+
+  /* 1. 限制合平移速度增量，斜向不放大；反向先制动到零再重新起步。
+   *    角速度保持原手感参数；平移+旋转的共同抓地分配留待标定。 */
+  chassis_motion_step(&chassis->vx, &chassis->vy, vx, vy,
+                      CHASSIS_LINEAR_ACCEL_MPS2, CHASSIS_LINEAR_DECEL_MPS2, dt);
   const float angularAccel = CHASSIS_ANGULAR_ACCEL_RPS2 * dt;
   const float angularDecel = CHASSIS_ANGULAR_DECEL_RPS2 * dt;
-  const float tvx = chassis->enabled ? vx : 0.0f;
-  const float tvy = chassis->enabled ? vy : 0.0f;
-  const float twz = chassis->enabled ? wz : 0.0f;
-  chassis->vx = approach(chassis->vx, tvx, fabsf(tvx) < fabsf(chassis->vx) ? linearDecel : linearAccel);
-  chassis->vy = approach(chassis->vy, tvy, fabsf(tvy) < fabsf(chassis->vy) ? linearDecel : linearAccel);
-  chassis->wz = approach(chassis->wz, twz, fabsf(twz) < fabsf(chassis->wz) ? angularDecel : angularAccel);
+  chassis->wz = approach(chassis->wz, wz, fabsf(wz) < fabsf(chassis->wz) ? angularDecel : angularAccel);
 
   /* 2. 坐标系变换：X 型布局把车体速度旋转 45° 到轮子坐标系。
    *    按“先还原原来的旋转顺序，再把前进后退和左右平移两轴对调”：
@@ -372,6 +356,10 @@ void chassis_update(chassis_t *chassis, float vx, float vy, float wz, float dt) 
   /* 4. 等比限幅：任一超限就整体缩放，保持 vx/vy/wz 的比例，车不会跑偏。 */
   float peak = 0.0f;
   for (unsigned i = 0; i < CHASSIS_WHEEL_COUNT; ++i) {
+    if (!isfinite(wheel[i])) {
+      chassis_clearOutput(chassis);
+      return;
+    }
     const float magnitude = fabsf(wheel[i]);
     if (magnitude > peak)
       peak = magnitude;
@@ -388,16 +376,15 @@ void chassis_update(chassis_t *chassis, float vx, float vy, float wz, float dt) 
   bool wheelValid[CHASSIS_WHEEL_COUNT];
   for (unsigned i = 0; i < CHASSIS_WHEEL_COUNT; ++i) {
     float velocity = 0.0f;
-    wheelValid[i] = motor_dji_getVelocity_deg_s(&chassis->motor[i], &velocity) != 0;
+    wheelValid[i] = motor_dji_getVelocity_deg_s(&chassis->motor[i], &velocity) != 0 && isfinite(velocity);
     if (!wheelValid[i])
       valid = false;
     chassis->velocityDegS[i] = wheelValid[i] ? velocity : 0.0f;
   }
 #if CHASSIS_REQUIRE_ALL_WHEELS
   if (!valid) {
-    for (unsigned i = 0; i < CHASSIS_WHEEL_COUNT; ++i) {
-      wheel[i] = 0.0f;
-    }
+    chassis_clearOutput(chassis);
+    return;
   }
 #else
   for (unsigned i = 0; i < CHASSIS_WHEEL_COUNT; ++i) {
@@ -412,13 +399,20 @@ void chassis_update(chassis_t *chassis, float vx, float vy, float wz, float dt) 
     const float target = wheel[i];
     const float measurement = chassis->velocityDegS[i];
     chassis->targetDegS[i] = target;
+    /* 调试模式允许其余轮运行时，失效轮也必须直接撤流而非走残速制动。 */
+    if (!wheelValid[i]) {
+      pid_reset(&chassis->pid[i], 0.0f);
+      chassis->brakeMask &= (unsigned char)~(1U << i);
+      chassis->ffPrevTarget[i] = 0.0f;
+      chassis->ffAccel[i] = 0.0f;
+      chassis->ffCurrentA[i] = 0.0f;
+      chassis->currentA[i] = 0.0f;
+      motor_dji_setCurrent(&chassis->motor[i], 0.0f);
+      continue;
+    }
 
-    /* 三种状态：
-     *   目标归零但轮子还在转 -> 主动制动（恒定电流，线性减速）
-     *   有目标或有残速        -> 正常转速闭环
-     *   完全停住              -> 断流滑行，并清掉积分残留
-     * 制动用滞回判断：高于 40 deg/s 才进，低于 12 deg/s 才退，
-     * 避免静止时编码器噪声在门限附近来回触发，把车抖得嗡嗡响。 */
+    /* 目标归零而有残速时比例制动，80/40 deg/s 滞回避免测速噪声触发。
+     * 完全停住后直接撤流并清历史；这不等同于观测到车身真实停稳。 */
     const unsigned char brakeBit = (unsigned char)(1U << i);
     const bool standstill = fabsf(target) < 1.0f;
     const float speedAbs = fabsf(measurement);
@@ -432,19 +426,14 @@ void chassis_update(chassis_t *chassis, float vx, float vy, float wz, float dt) 
     const bool spinning = (chassis->brakeMask & brakeBit) != 0U;
     float current = 0.0f;
     float ff = 0.0f;
-    if (chassis->enabled && standstill && spinning) {
-      /* 制动电流 = 基准 + 该轮当前转速下的摩擦。四轮实测摩擦差 33%
-       * （i_c 0.273~0.363 A），原来四轮一律 2.5 A：摩擦小的轮刹得凶、
-       * 摩擦大的轮刹得软，停车瞬间车身会甩一下。按表补齐后四轮减速度一致。 */
-      const float brakeDir = (measurement > 0.0f) ? -1.0f : 1.0f;
-      float brake = CHASSIS_BRAKE_CURRENT_A;
-#if CHASSIS_BRAKE_FRICTION_ENABLE
-      brake += ff_frictionCurrent(i, speedAbs);
-#endif
-      current = brakeDir * brake;
+    const float previousIntegral = chassis->pid[i].integral;
+    const bool driving = !standstill;
+    const bool active = driving || spinning;
+    if (standstill && spinning) {
+      current = chassis_residual_brake(measurement, s_pidGains[i].kp, CHASSIS_BRAKE_CURRENT_A);
       pid_reset(&chassis->pid[i], 0.0f);
-      current = clamp(current, -chassis_limit(i), chassis_limit(i));
-    } else if (chassis->enabled && (fabsf(target) > 1.0f || spinning)) {
+      chassis->ffAccel[i] = 0.0f;
+    } else if (driving) {
       /* 前馈：摩擦项按目标转速查表，惯量项用目标的角加速度。
        * 两项都只看目标值，不构成反馈环；它把 PID 积分在起步时该垫的那部分电流提前给出来，
        * 四轮起步/换向才能对齐（实测四轮启动摩擦 0.35~0.88 A，差 2.5 倍）。 */
@@ -466,10 +455,30 @@ void chassis_update(chassis_t *chassis, float vx, float vy, float wz, float dt) 
         else if (target < -1.0f)
           current -= CHASSIS_FRICTION_FF_A;
       }
-      current = clamp(current, -chassis_limit(i), chassis_limit(i));
     } else {
       pid_reset(&chassis->pid[i], 0.0f);
       chassis->ffAccel[i] = 0.0f;
+    }
+
+    if (!isfinite(current) || !isfinite(ff)) {
+      chassis_clearOutput(chassis);
+      return;
+    }
+    if (active) {
+      const float requested = current;
+      const float limit = chassis_limit(i);
+      current = clamp(current, -limit, limit);
+      float previousCurrent = chassis->currentA[i];
+      /* 请求制动时，方向和请求幅值是硬边界：不能因旧电流的变化率限制
+       * 继续正功驱动或超过当前制动请求；包含正常速度环的减速/换向。
+       * 安全撤流/降幅立即生效，只有增加制动力才从合法历史值慢慢爬升。 */
+      if ((standstill && spinning) || current * measurement < 0.0f)
+        previousCurrent = clamp(previousCurrent, fminf(current, 0.0f), fmaxf(current, 0.0f));
+      current = chassis_current_step(previousCurrent, current, CHASSIS_CURRENT_SLEW_A_PER_S, dt);
+      current = clamp(current, -limit, limit);
+      /* PID 自身不知道叠加前馈后的限幅/变化率限制：只冻结加深饱和的积分，允许退积分。 */
+      if (driving && (requested - current) * (chassis->pid[i].integral - previousIntegral) > 0.0f)
+        chassis->pid[i].integral = previousIntegral;
     }
 
     chassis->ffCurrentA[i] = ff;
